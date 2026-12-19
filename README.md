@@ -1,43 +1,201 @@
-# AgentBoard
+# agent-ntf
 
-Desk notifier for AI agent sessions on a Waveshare ESP32-C6-LCD-1.47 (MicroPython 1.29).
-Each Claude Code / Codex / omp / agy session is a row; the board flashes **red** when a session is blocked on you
-(permission prompt, ask/question tool) and **green** when it finished its turn. Going back to the session clears it;
-an unattended alert stops flashing after 5 minutes. With no sessions the screen shows a Clawd screensaver.
+**A desk light for your AI coding agents.** A small ESP32-C6 board with a 1.47" screen lists every running
+Claude Code, Codex, omp and Antigravity session, and flashes when one of them needs you, so you can stop
+checking terminals.
 
-Design: `docs/specs/2026-12-19-agentboard-design.md`.
+<p align="center">
+  <img src="docs/img/alert-red.png" width="220" alt="A session is blocked waiting for you: its row and the screen border flash red">
+  &nbsp;&nbsp;
+  <img src="docs/img/alert-green.png" width="220" alt="A session finished its turn: its row and the screen border flash green">
+  &nbsp;&nbsp;
+  <img src="docs/img/saver-dvd.png" width="220" alt="Screensaver: Clawd bouncing around like the DVD logo">
+</p>
+<p align="center"><sub>Real frames captured from the board's display memory.</sub></p>
 
-## Deploy firmware
+| Light | Meaning | Clears when |
+|---|---|---|
+| 🔴 **Red** flashing | A session is **blocked on you**: permission/approval prompt, or the agent asked you a question | you approve or answer |
+| 🟢 **Green** flashing | A session **finished its turn** and waits for your next message | you send a message |
+| — | Unattended alerts stop flashing after **5 minutes**; the row stays tinted until the session moves on | |
+
+The row, a border around the screen and the board's RGB LED flash together. With no sessions running,
+the screen shows Clawd, the Claude Code mascot.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph PC
+    CC[Claude Code] -- hooks --> N[pc/notify.py]
+    CX[Codex] -- hooks --> N
+    AG[Antigravity agy] -- hooks --> N
+    OMP[omp] -- extension --> E[omp/index.ts]
+  end
+  N -- "GET /e?a=…&s=…" --> B[(ESP32-C6 board<br/>agentboard.local)]
+  E -- "GET /e?a=…&s=…" --> B
+  B --> L[LCD rows + border]
+  B --> R[RGB LED]
+```
+
+- Each agent's hook system calls `pc/notify.py <agent> <state>` with the hook's JSON on stdin. The notifier
+  extracts the session id and project folder, hands the HTTP request to a **detached** process and exits in
+  ~40 ms, so an agent never waits on the network, even when the board is off.
+- The board runs MicroPython: an asyncio web server on port 80, a session table (max 8 rows), and a renderer
+  at 4 Hz (10 fps for the screensaver).
+- Events carry the PC's timestamp; the board drops anything older than what it already has for that session,
+  so out-of-order delivery can't resurrect a stale state.
+
+## Hardware
+
+[Waveshare ESP32-C6-LCD-1.47](https://www.waveshare.com/wiki/ESP32-C6-LCD-1.47): ESP32-C6 (Wi-Fi 6 2.4 GHz,
+BLE 5, 802.15.4), 8 MB flash, ST7789 172×320 IPS with rounded corners, WS2812 RGB LED, microSD, BOOT button.
+No soldering, just a USB-C cable.
+
+| Part | GPIO |
+|---|---|
+| LCD (SPI) | SCK 7, MOSI 6, CS 14, DC 15, RST 21, backlight 22 (column offset 34) |
+| RGB LED | 8 (this unit wants **RGB** byte order, not the usual GRB) |
+| BOOT button | 9 |
+| microSD CS | 4 (held high; shares the LCD's SPI bus) |
+
+## Setup
+
+### 1. Flash MicroPython
+```
+uvx esptool --port COM5 erase-flash
+uvx esptool --port COM5 write-flash 0 ESP32_GENERIC_C6-<date>-v1.29.0.bin
+```
+Firmware: <https://micropython.org/download/ESP32_GENERIC_C6/>. Back up the factory image first if you want it
+back later: `uvx esptool --port COM5 read-flash 0 ALL factory.bin`.
+
+### 2. Deploy the board firmware
 ```
 python deploy.py --ssid "MyWiFi" [--profile "MyWiFi 5G"] [--port COM5]
 ```
-Needs MicroPython on the board (`ESP32_GENERIC_C6`) and `uv` on the PC. Copies `firmware/*.py` plus a generated
-`wifi_secret.py` and reboots. The board joins `--ssid` (2.4 GHz only); the password is read from the saved Windows
-Wi-Fi profile `--profile` (default: same as the SSID), never printed or committed. The board serves `http://agentboard.local`
-(`GET /` lists sessions as JSON).
+The board joins `--ssid` (2.4 GHz only). The password is read from the saved Windows Wi-Fi profile `--profile`
+(default: the SSID), written to a temp file, uploaded as `wifi_secret.py` and deleted. It is never printed or
+committed. After a reboot the board answers at `http://agentboard.local` (`GET /` lists sessions as JSON) and
+shows its IP at the bottom of the screen.
 
-BOOT button (optional): short press silences alerts, long press (≥1.5 s) removes finished/silenced rows.
+### 3. Hook up your agents
+Use the **full path** of a CPython 3 interpreter: on Windows the `python` alias adds ~150 ms to every hook.
+Below, `<python.exe>` is that path and `<repo>` is this checkout.
 
-## Agent hooks
-All CLI hooks run `<python.exe> -I <repo>/pc/notify.py <agent> <state>`, where `<python.exe>` is the full path of a
-CPython 3 interpreter (the Windows `python` alias adds ~150 ms per call) and `<repo>` is this checkout.
+<details>
+<summary><b>Claude Code</b>: merge into <code>~/.claude/settings.json</code> → <code>hooks</code></summary>
 
-| Agent | Config | Events |
-|---|---|---|
-| Claude Code | `~/.claude/settings.json` (`hooks`) | UserPromptSubmit/PostToolUse → working, PermissionRequest + PreToolUse[AskUserQuestion] → blocked, Stop → done, Interrupt → idle, SessionEnd → end (sync, so it leaves before exit; the rest `async`). Subagents get their own row (`<session>/<agent_id>`), removed by SubagentStop |
-| Codex | `~/.codex/hooks.json` | same minus AskUserQuestion/subagents; Interrupt and SessionEnd sync (Codex caps them at 3 s). **Trust them once: run `codex`, `/hooks`** — untrusted hooks are skipped |
-| agy | `~/.gemini/config/hooks.json` | PreInvocation/PostToolUse → working, PreToolUse[ask_question] → blocked, Stop (normal end only) → done |
-| omp | `~/.omp/agent/extensions/agentboard/index.ts` (copy of `omp/index.ts`) | agent_start/tool_result → working, ask tool + tool approvals → blocked, agent_end → done, session_shutdown and /new or /resume (session_switch) → end |
+```json
+{
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude working", "async": true, "timeout": 5 }] }],
+  "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude working", "async": true, "timeout": 5 }] }],
+  "PermissionRequest":[{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude blocked", "async": true, "timeout": 5 }] }],
+  "PreToolUse":       [{ "matcher": "AskUserQuestion", "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude blocked", "async": true, "timeout": 5 }] }],
+  "Stop":             [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude done", "async": true, "timeout": 5 }] }],
+  "Interrupt":        [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude idle", "async": true, "timeout": 5 }] }],
+  "SubagentStop":     [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude end", "async": true, "timeout": 5 }] }],
+  "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py claude end", "async": false, "timeout": 5 }] }]
+}
+```
+Append to existing event arrays instead of replacing them. Subagents get their own row (`<session>/<agent_id>`).
+</details>
 
-Set `AGENTBOARD_URL` to point hooks elsewhere (e.g. a local capture server for testing).
+<details>
+<summary><b>Codex</b>: <code>~/.codex/hooks.json</code>, then trust them once with <code>/hooks</code></summary>
 
-Known gaps: agy permission prompts have no event (no red); after you approve a long-running Claude/Codex tool the row stays red until the tool finishes (no event in between); agy has no session-end event and a terminal closed
-without exiting (or omp quit with Ctrl+C) leaves its row until 12 h pass or a long BOOT press.
+```json
+{
+  "hooks": {
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py codex working", "async": true, "timeout": 3 }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py codex working", "async": true, "timeout": 3 }] }],
+    "PermissionRequest":[{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py codex blocked", "async": true, "timeout": 3 }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py codex done", "async": true, "timeout": 3 }] }],
+    "Interrupt":        [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py codex idle", "async": false, "timeout": 3 }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py codex end", "async": false, "timeout": 3 }] }]
+  }
+}
+```
+Codex skips new or changed hooks until you approve them in the `/hooks` screen.
+</details>
 
-## Tests
+<details>
+<summary><b>Antigravity (agy)</b>: <code>~/.gemini/config/hooks.json</code></summary>
+
+```json
+{
+  "agentboard": {
+    "enabled": true,
+    "PreInvocation": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py agy working", "timeout": 5 }],
+    "PostToolUse":   [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py agy working", "timeout": 5 }] }],
+    "PreToolUse":    [{ "matcher": "ask_question", "hooks": [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py agy blocked", "timeout": 5 }] }],
+    "Stop":          [{ "type": "command", "command": "<python.exe> -I <repo>/pc/notify.py agy done", "timeout": 5 }]
+  }
+}
+```
+Non-tool events (`PreInvocation`, `Stop`) use the flat entry form; a nested `hooks` array is silently ignored there.
+</details>
+
+<details>
+<summary><b>omp</b>: copy the extension</summary>
+
+```
+mkdir ~/.omp/agent/extensions/agentboard
+cp omp/index.ts ~/.omp/agent/extensions/agentboard/index.ts
+```
+Covers prompts, `ask` questions, tool approvals (tracked per `approvalId`), end of turn, `/new`/`/resume` and exit.
+</details>
+
+Set `AGENTBOARD_URL` (e.g. `http://192.168.1.42`) to point the hooks somewhere else, such as a local capture
+server while testing.
+
+## Screensaver
+
+When no session is running, Clawd keeps the desk company: walking and muttering in an unknown alphabet,
+bouncing around like the DVD logo (it does hit the corner, every 18 s), and napping.
+
+<p align="center">
+  <img src="docs/img/saver-walk.png" width="200" alt="Clawd walking with a speech bubble of made-up glyphs">
+  &nbsp;&nbsp;
+  <img src="docs/img/saver-dvd.png" width="200" alt="Clawd bouncing like the DVD logo, changing colour on every bounce">
+  &nbsp;&nbsp;
+  <img src="docs/img/saver-sleep.png" width="200" alt="Clawd asleep with z's floating up">
+</p>
+
+The first event from any session brings the list straight back.
+
+## Details
+
+- **BOOT button** (optional): short press silences all alerts, long press (≥ 1.5 s) removes finished and
+  silenced rows.
+- **Limits**: 8 rows (the oldest non-blocked row is evicted); a row with no event for 12 h disappears.
+- **HTTP API**: `GET /e?a=<claude|codex|omp|agy>&s=<working|blocked|done|idle|end>&id=<session>&p=<label>&t=<epoch ms>`
+  → `204` (`400` on bad input); `GET /` → JSON list of rows. No authentication: anyone on your LAN can
+  blink your lights.
+- **Latency**: hook returns in ~40 ms; the board shows the change ~0.2 s later.
+- **Robustness**: request lines are capped at 1 KB, non-ASCII project names render as `?`, Wi-Fi reconnects
+  every few seconds (`NO WIFI` in the footer meanwhile), and an unexpected crash reboots the board.
+
+## Known gaps
+
+- agy has no event for its permission prompts (they don't turn red) and no session-end event.
+- After you approve a long-running Claude/Codex tool, the row stays red until the tool finishes.
+- A terminal closed without exiting (or omp quit with Ctrl+C) leaves its row until a long BOOT press or 12 h.
+
+## Troubleshooting
+
+- **The first event after a quiet spell takes ~3 s**: something is resolving `agentboard.local` dual-stack;
+  the board only answers IPv4 (A) mDNS queries. The notifier and the omp extension already resolve IPv4 only.
+- **Red and green swapped on the LED**: your LED uses GRB order; drop the `RGBPixel` subclass in `firmware/main.py`.
+- **Nothing on the board from Codex**: approve the hooks in Codex's `/hooks` screen.
+
+## Development
+
 ```
 python -I -m unittest discover -s tests
 ```
+`firmware/sessions.py` is pure Python and runs on both MicroPython and CPython, so the session logic is tested
+on the PC. Design notes: [`docs/specs/2026-12-19-agentboard-design.md`](docs/specs/2026-12-19-agentboard-design.md).
 
-## Restore the factory firmware
-`%USERPROFILE%\esp32c6_backup\factory_full_8MB.bin`: `uvx esptool --port COM5 write-flash 0 factory_full_8MB.bin`
+## License
+
+[MIT](LICENSE). Clawd and Claude are Anthropic's; this is an unofficial fan project.
