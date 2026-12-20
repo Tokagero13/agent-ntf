@@ -89,7 +89,16 @@ def make_server(link, port, timeout=3.0):
             self.end_headers()
             self.wfile.write(data)
 
+        def _local(self):
+            # binding to 127.0.0.1 is not enough: DNS rebinding reaches it under a foreign Host name
+            if (self.headers.get("Host") or "").lower() in self.server.local_hosts:
+                return True
+            self._reply(403, {"error": "local requests only"})
+            return False
+
         def do_GET(self):
+            if not self._local():
+                return
             if self.path.startswith("/e?") and len(self.path) < 1024:
                 return self._reply(204 if link.send(self.path) else 503)
             if self.path == "/":
@@ -105,10 +114,21 @@ def make_server(link, port, timeout=3.0):
             self._reply(404)
 
         def do_POST(self):
+            # read the body before any reply: closing with unread data resets the connection instead of answering
+            raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))
+            if not self._local():
+                return
             if self.path != "/wifi":
                 return self._reply(404)
+            if self.headers.get("Origin"):  # a web page in your browser, not a local tool
+                return self._reply(403, {"ok": False, "error": "browser requests not allowed"})
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                # cross-site pages can only send form/text bodies without a CORS preflight, which we never answer
+                return self._reply(415, {"ok": False, "error": "Content-Type must be application/json"})
             try:
-                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1024)))
+                if len(raw) > 1024:
+                    raise ValueError
+                body = json.loads(raw)
                 ssid, password = body["ssid"], body.get("password", "")
                 if not isinstance(ssid, str) or not isinstance(password, str):
                     raise ValueError
@@ -126,7 +146,10 @@ def make_server(link, port, timeout=3.0):
         def log_message(self, *args):
             pass
 
-    return http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    bound = srv.server_address[1]
+    srv.local_hosts = {"127.0.0.1:%d" % bound, "localhost:%d" % bound}
+    return srv
 
 
 def serve_serial(link, portname):
@@ -178,7 +201,8 @@ def run_wifi(args):
     if password is None:
         password = getpass.getpass("Password for %r (empty for an open network): " % args.ssid)
     req = urllib.request.Request("http://127.0.0.1:%d/wifi" % args.listen,
-                                 data=json.dumps({"ssid": args.ssid, "password": password}).encode())
+                                 data=json.dumps({"ssid": args.ssid, "password": password}).encode(),
+                                 headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             print("board saved %r and is reconnecting" % args.ssid)

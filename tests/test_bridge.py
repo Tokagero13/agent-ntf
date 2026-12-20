@@ -36,8 +36,10 @@ class BridgeTest(unittest.TestCase):
         self.srv.shutdown()
         self.srv.server_close()
 
-    def call(self, path, body=None):
-        req = urllib.request.Request(self.base + path, data=body and json.dumps(body).encode())
+    def call(self, path, body=None, headers=None):
+        hdrs = {"Content-Type": "application/json"} if body is not None else {}
+        hdrs.update(headers or {})
+        req = urllib.request.Request(self.base + path, data=body and json.dumps(body).encode(), headers=hdrs)
         try:
             with urllib.request.urlopen(req, timeout=3) as r:
                 return r.status, r.read()
@@ -89,6 +91,35 @@ class BridgeTest(unittest.TestCase):
         self.link.attach(port)
         self.link.feed(b"Traceback (most recent call last):\n")
         self.assertEqual(self.call("/")[0], 200)
+
+    def test_wifi_rejects_browser_origin(self):
+        # a web page open in the browser can POST to 127.0.0.1: it must not repoint the board
+        port = FakePort(self.link, {b"WIFI ": b"OK WIFI x\n"})
+        self.link.attach(port)
+        status, _ = self.call("/wifi", {"ssid": "Evil", "password": "secret123"}, {"Origin": "https://evil.example"})
+        self.assertEqual((status, port.written), (403, []))
+
+    def test_wifi_requires_json_content_type(self):
+        # text/plain is a "simple" cross-site request browsers send without a CORS preflight
+        port = FakePort(self.link, {b"WIFI ": b"OK WIFI x\n"})
+        self.link.attach(port)
+        status, _ = self.call("/wifi", {"ssid": "Evil", "password": "secret123"}, {"Content-Type": "text/plain"})
+        self.assertEqual((status, port.written), (415, []))
+
+    def test_foreign_host_header_rejected(self):
+        # DNS rebinding: evil.example resolving to 127.0.0.1 still sends its own Host header
+        port = FakePort(self.link, {b"STATE": b"STATE {}\n", b"WIFI ": b"OK WIFI x\n"})
+        self.link.attach(port)
+        evil = {"Host": "evil.example:%d" % self.srv.server_address[1]}
+        self.assertEqual(self.call("/", headers=evil)[0], 403)
+        self.assertEqual(self.call("/e?a=claude&s=done&t=1", headers=evil)[0], 403)
+        self.assertEqual(self.call("/wifi", {"ssid": "Evil", "password": "secret123"}, evil)[0], 403)
+        self.assertEqual(port.written, [])
+
+    def test_localhost_host_accepted(self):
+        port = FakePort(self.link)
+        self.link.attach(port)
+        self.assertEqual(self.call("/e?a=claude&s=done&t=1", headers={"Host": "localhost:%d" % self.srv.server_address[1]})[0], 204)
 
     def test_password_never_logged(self):
         self.link.attach(FakePort(self.link, {b"WIFI ": b"OK WIFI Office\n"}))
