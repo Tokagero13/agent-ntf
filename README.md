@@ -176,8 +176,10 @@ The password comes from the saved Windows profile (`--profile`, default: same as
 (`--prompt`, or automatically when no profile is saved). The board saves it, reconnects within seconds without a
 reboot, and **remembers up to 5 networks**: at boot it joins whichever known network is in range, most recently
 added first. The same thing as an API call: `POST http://127.0.0.1:8765/wifi` with
-`{"ssid": "...", "password": "..."}`. Changing Wi-Fi deliberately needs the cable: the board's own Wi-Fi API can't
-do it, so nobody on your network can repoint your board.
+`{"ssid": "...", "password": "..."}` and `Content-Type: application/json`. Changing Wi-Fi deliberately needs the
+cable: the board's own Wi-Fi API can't do it, so nobody on your network can repoint your board. The bridge also
+refuses requests from web pages in your browser (any `Origin` header, non-JSON bodies, or a `Host` other than
+`127.0.0.1`/`localhost`), so a malicious site can't change it through `127.0.0.1` either.
 
 ## Screensaver
 

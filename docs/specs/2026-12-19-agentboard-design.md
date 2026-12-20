@@ -68,7 +68,9 @@ Invoked by **absolute path** `<python.exe> -I` (measured ~41 ms start; the `pyth
   (a COM port allows one opener, so per-hook senders cannot use it). Serves `127.0.0.1:8765`: `GET /e?…` → one line
   on the cable → `204` (`503` without board); `GET /` → `STATE` round trip; `POST /wifi {"ssid","password"}` →
   `WIFI {json}` line, waits ≤ 3 s for the board's `OK WIFI` / `ERR WIFI`. Sends `PING` every 5 s; reopens the port
-  every 2 s after unplug/reboot. Logs never contain passwords.
+  every 2 s after unplug/reboot. Logs never contain passwords. Every route requires a `Host` of
+  `127.0.0.1:<port>`/`localhost:<port>` (DNS rebinding); `/wifi` also rejects any `Origin` header and non-JSON
+  bodies (cross-site pages cannot send JSON without a CORS preflight, which the bridge never answers).
 - **Both paths, always**: `notify.py` and the omp extension send each event to the board (Wi-Fi) and the bridge,
   **in parallel** (a closed localhost port takes ~2 s to fail on Windows). The board's timestamp rule drops the
   duplicate. `AGENTBOARD_BRIDGE` overrides the bridge URL; empty disables it.
