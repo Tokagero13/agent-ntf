@@ -70,8 +70,8 @@ class Sessions:
     def apply(self, ev, now):
         key = ev["a"] + ":" + ev["id"]
         r = self._s.get(key)
-        if r is not None and ev["t"] < r["t"]:
-            return False
+        if r is not None and (ev["t"] < r["t"] or (ev["t"], ev["s"], ev["p"]) == (r["t"], r["state"], r["project"])):
+            return False  # older, or the second copy of the same event (sent over Wi-Fi and USB)
         if r is None:
             if len(self._s) >= self.max_rows:
                 self._evict()

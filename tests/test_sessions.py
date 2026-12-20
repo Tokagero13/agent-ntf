@@ -81,6 +81,22 @@ class SessionsTest(unittest.TestCase):
         s.apply(ev("end", t=2), 0)
         self.assertEqual(s.rows(0), [])
 
+    def test_duplicate_copy_after_ack_is_ignored(self):
+        # every event arrives twice (Wi-Fi + USB bridge): the late copy must not un-ack or restart the flash window
+        s = Sessions(flash=300)
+        s.apply(ev("done", t=7), 0)
+        s.ack()
+        self.assertFalse(s.apply(ev("done", t=7), 200))
+        self.assertTrue(s.rows(250)[0]["acked"])
+        self.assertIsNone(s.alert(250))
+        self.assertIsNone(s.alert(400))  # window still counts from the first copy
+
+    def test_distinct_event_in_same_millisecond_applies(self):
+        s = Sessions()
+        s.apply(ev("working", t=7), 0)
+        self.assertTrue(s.apply(ev("blocked", t=7), 0))
+        self.assertEqual(s.rows(0)[0]["state"], "blocked")
+
     def test_end_then_older_event_stays_removed(self):
         s = Sessions()
         s.apply(ev("done", t=1), 0)
