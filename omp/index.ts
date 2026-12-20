@@ -9,6 +9,8 @@ type Ev = { toolName?: string; approvalId?: string };
 type Pi = { on(event: string, handler: (event: Ev, ctx: Ctx) => Promise<void>): void };
 
 const BASE = process.env.AGENTBOARD_URL ?? "http://agentboard.local";
+// pc/bridge.py forwards over the USB cable; both paths get every event and the board drops the duplicate
+const BRIDGE = process.env.AGENTBOARD_BRIDGE ?? "http://127.0.0.1:8765";
 // Module state is shared by the main session and its subagents (the factory is rebound per session).
 const pending = new Set<string>(); // approval ids waiting for the user
 let main: { id: string; project: string } | undefined;
@@ -23,9 +25,11 @@ async function boardOrigin(): Promise<string> {
 function send(state: string, timeoutMs = 3000, to = main): Promise<unknown> {
 	if (!to) return Promise.resolve();
 	const q = new URLSearchParams({ a: "omp", s: state, id: to.id, p: basename(to.project), t: String(Date.now()) });
-	return boardOrigin()
-		.then((origin) => fetch(`${origin}/e?${q}`, { signal: AbortSignal.timeout(timeoutMs) }))
-		.catch(() => {});
+	const get = (origin: string) => fetch(`${origin}/e?${q}`, { signal: AbortSignal.timeout(timeoutMs) });
+	return Promise.allSettled([
+		boardOrigin().then(get),
+		BRIDGE ? get(BRIDGE) : Promise.resolve(),
+	]);
 }
 
 export default function (pi: Pi) {

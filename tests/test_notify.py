@@ -51,12 +51,41 @@ class BuildUrlTest(unittest.TestCase):
         self.assertEqual(base, "http://10.0.0.5/e")
 
 
+def capture_server():
+    got, seen = [], threading.Event()
+
+    class Board(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            got.append(self.path)
+            self.send_response(204)
+            self.end_headers()
+            seen.set()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Board)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, "http://127.0.0.1:%d" % srv.server_address[1], got, seen
+
+
+class TargetsTest(unittest.TestCase):
+    def test_default_targets_are_bridge_and_board(self):
+        self.assertEqual(notify.targets({}), ["http://127.0.0.1:8765", "http://agentboard.local"])
+
+    def test_overrides_and_disabled_bridge(self):
+        self.assertEqual(notify.targets({"AGENTBOARD_URL": "http://10.0.0.5", "AGENTBOARD_BRIDGE": ""}),
+                         ["http://10.0.0.5"])
+
+
 class MainTest(unittest.TestCase):
     def setUp(self):
         os.environ["AGENTBOARD_URL"] = "http://10.255.255.1"  # unroutable: the board is "off"
+        os.environ["AGENTBOARD_BRIDGE"] = ""  # never reach a real bridge from tests
 
     def tearDown(self):
         os.environ.pop("AGENTBOARD_URL", None)
+        os.environ.pop("AGENTBOARD_BRIDGE", None)
 
     def test_main_returns_without_network(self):
         out = io.StringIO()
@@ -80,28 +109,39 @@ class MainTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
 
     def test_main_delivers_event_to_board(self):
-        got, seen = [], threading.Event()
-
-        class Board(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):
-                got.append(self.path)
-                self.send_response(204)
-                self.end_headers()
-                seen.set()
-
-            def log_message(self, *a):
-                pass
-
-        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Board)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv, url, got, seen = capture_server()
         try:
-            os.environ["AGENTBOARD_URL"] = "http://127.0.0.1:%d" % srv.server_address[1]
+            os.environ["AGENTBOARD_URL"] = url
             notify.main(["claude", "done"], io.StringIO("not json"))
             self.assertTrue(seen.wait(5), "no request reached the board")
         finally:
             srv.shutdown()
         _, p = q("http://x" + got[0])
         self.assertEqual((p["a"], p["s"], p["id"]), ("claude", "done", "claude"))
+
+    def test_main_delivers_to_board_and_bridge(self):
+        board, board_url, board_got, board_seen = capture_server()
+        bridge, bridge_url, bridge_got, bridge_seen = capture_server()
+        try:
+            os.environ["AGENTBOARD_URL"], os.environ["AGENTBOARD_BRIDGE"] = board_url, bridge_url
+            notify.main(["codex", "blocked"], io.StringIO('{"session_id": "s1"}'))
+            self.assertTrue(board_seen.wait(5) and bridge_seen.wait(5), "both paths must get the event")
+        finally:
+            board.shutdown()
+            bridge.shutdown()
+        self.assertEqual(board_got, bridge_got)  # identical event, the board drops the duplicate by timestamp
+
+    def test_dead_bridge_does_not_delay_board(self):
+        # Windows takes ~2 s to fail a connect to a closed localhost port: the sends must run in parallel
+        board, board_url, _, board_seen = capture_server()
+        try:
+            os.environ["AGENTBOARD_URL"], os.environ["AGENTBOARD_BRIDGE"] = board_url, "http://127.0.0.1:9"
+            start = time.monotonic()
+            notify.main(["omp", "done"], io.StringIO("{}"))
+            self.assertTrue(board_seen.wait(5))
+            self.assertLess(time.monotonic() - start, 1.5)
+        finally:
+            board.shutdown()
 
     def test_ipv4_url_resolves_host_to_ipv4_only(self):
         # agentboard.local answers mDNS A queries only; a dual-stack lookup stalls ~2.7 s waiting for AAAA

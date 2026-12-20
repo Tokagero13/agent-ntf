@@ -63,6 +63,26 @@ Invoked by **absolute path** `<python.exe> -I` (measured ~41 ms start; the `pyth
 - Project labels are rendered with the built-in 8×8 ASCII font: non-ASCII characters become `?`.
 - Wi-Fi credentials in `wifi_secret.py` on the board only, generated at deploy time from the Windows profile `MyWiFi 5G` via `netsh wlan show profile name="MyWiFi 5G" key=clear` (verified to work without elevation); never committed, never printed.
 
+### Wired mode and Wi-Fi switching (user request, 2026-12-20)
+- **USB bridge** `pc/bridge.py` (run with `uv run`, needs `pyserial`): the only owner of the board's serial port
+  (a COM port allows one opener, so per-hook senders cannot use it). Serves `127.0.0.1:8765`: `GET /e?…` → one line
+  on the cable → `204` (`503` without board); `GET /` → `STATE` round trip; `POST /wifi {"ssid","password"}` →
+  `WIFI {json}` line, waits ≤ 3 s for the board's `OK WIFI` / `ERR WIFI`. Sends `PING` every 5 s; reopens the port
+  every 2 s after unplug/reboot. Logs never contain passwords.
+- **Both paths, always**: `notify.py` and the omp extension send each event to the board (Wi-Fi) and the bridge,
+  **in parallel** (a closed localhost port takes ~2 s to fail on Windows). The board's timestamp rule drops the
+  duplicate. `AGENTBOARD_BRIDGE` overrides the bridge URL; empty disables it.
+- **Board**: `usb_task` reads stdin lines (`/e?…`, `WIFI {…}`, `STATE`, `PING`); replies with `print`. Footer
+  shows `USB` if a line arrived in the last 12 s.
+- **Networks**: `wifi_secret.NETWORKS` = up to 5 `(ssid, password)`, most recent first (`firmware/netcfg.py`).
+  Boot/reconnect picks the first known network seen in a scan (scan skipped when only one is known: it blocks
+  ~2 s), else the most recent. A `WIFI` line validates (SSID 1–32 bytes, password empty or 8–63), saves the
+  list and reconnects without reboot. Old single `SSID`/`PASSWORD` files still load.
+- **Deploy**: `--ssid` optional; without it only code is copied and the saved networks stay.
+- Changing Wi-Fi is not offered on the board's network API (anyone on the LAN could repoint the board).
+- Verified 2026-12-20 at a new location whose router isolates Wi-Fi clients: events delivered over USB
+  with no Wi-Fi, `bridge.py wifi` joined the new network in ~9 s, list survived a code-only redeploy + reboot.
+
 ### Screensaver (user request, 2026-12-19)
 Shown only while there are **no sessions**; the first event switches straight to the list. `saver.py` loops three scenes at ~11 fps:
 walking Clawd 15 s (blinks, hops; a speech bubble of made-up pixel glyphs pops up at random moments, ~⅓ of the time),

@@ -7,27 +7,22 @@ The board joins --ssid (2.4 GHz). The password is read from the saved Windows Wi
 """
 import argparse
 import os
-import re
 import subprocess
 import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FILES = ("sessions.py", "lcd.py", "saver.py", "main.py")
+sys.path[:0] = [os.path.join(HERE, "pc"), os.path.join(HERE, "firmware")]
+from netcfg import render  # noqa: E402
+from winwifi import wifi_key  # noqa: E402
 
-
-def wifi_key(profile):
-    out = subprocess.run(["netsh", "wlan", "show", "profile", "name=" + profile, "key=clear"],
-                         capture_output=True).stdout.decode("oem", "replace")
-    m = re.search(r"Key Content\s*:\s*(.+)", out)
-    if not m:
-        sys.exit("deploy: no saved Wi-Fi key for profile %r" % profile)
-    return m.group(1).strip()
+FILES = ("sessions.py", "netcfg.py", "lcd.py", "saver.py", "main.py")
 
 
 def main():
     ap = argparse.ArgumentParser(description="Deploy AgentBoard firmware")
-    ap.add_argument("--ssid", required=True, help="2.4 GHz network the board joins")
+    ap.add_argument("--ssid", help="2.4 GHz network the board joins; replaces its saved networks "
+                                   "(omit to keep them, e.g. networks added with bridge.py wifi)")
     ap.add_argument("--profile", help="saved Windows Wi-Fi profile holding the password (default: --ssid)")
     ap.add_argument("--port", default="COM5", help="board serial port")
     args = ap.parse_args()
@@ -35,16 +30,21 @@ def main():
     tmp = tempfile.mkdtemp()
     secret = os.path.join(tmp, "wifi_secret.py")
     try:
-        with open(secret, "w", encoding="utf-8") as f:
-            f.write("SSID = %r\nPASSWORD = %r\n" % (args.ssid, wifi_key(args.profile or args.ssid)))
-        cmd = ["uvx", "mpremote", "connect", port, "cp", secret, ":wifi_secret.py"]
+        cmd = ["uvx", "mpremote", "connect", port]
+        if args.ssid:
+            password = wifi_key(args.profile or args.ssid)
+            if password is None:
+                sys.exit("deploy: no saved Wi-Fi key for profile %r" % (args.profile or args.ssid))
+            with open(secret, "w", encoding="utf-8") as f:
+                f.write(render([(args.ssid, password)]))
+            cmd += ["cp", secret, ":wifi_secret.py", "+"]
         for name in FILES:
-            cmd += ["+", "cp", os.path.join(HERE, "firmware", name), ":" + name]
-        cmd += ["+", "reset"]
-        print("deploy: wifi_secret.py " + " ".join(FILES) + " -> " + port)
+            cmd += ["cp", os.path.join(HERE, "firmware", name), ":" + name, "+"]
+        cmd += ["reset"]
+        print("deploy: " + ("wifi_secret.py " if args.ssid else "") + " ".join(FILES) + " -> " + port)
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode
         if rc:
-            sys.exit("deploy: mpremote failed (exit %d)" % rc)
+            sys.exit("deploy: mpremote failed (exit %d); is the USB bridge running? stop it first" % rc)
         print("deploy: done, board rebooting")
     finally:
         if os.path.exists(secret):

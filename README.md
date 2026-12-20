@@ -32,8 +32,11 @@ flowchart LR
     AG[Antigravity agy] -- hooks --> N
     OMP[omp] -- extension --> E[omp/index.ts]
   end
-  N -- "GET /e?a=…&s=…" --> B[(ESP32-C6 board<br/>agentboard.local)]
-  E -- "GET /e?a=…&s=…" --> B
+  N -- "Wi-Fi: GET /e?a=…&s=…" --> B[(ESP32-C6 board<br/>agentboard.local)]
+  E -- Wi-Fi --> B
+  N -- localhost --> BR[pc/bridge.py]
+  E -- localhost --> BR
+  BR -- USB cable --> B
   B --> L[LCD rows + border]
   B --> R[RGB LED]
 ```
@@ -43,8 +46,10 @@ flowchart LR
   ~40 ms, so an agent never waits on the network, even when the board is off.
 - The board runs MicroPython: an asyncio web server on port 80, a session table (max 8 rows), and a renderer
   at 4 Hz (10 fps for the screensaver).
+- Every event goes out **two ways at once**: over Wi-Fi straight to the board, and to the optional USB bridge on
+  `127.0.0.1:8765`, which writes it to the board over its USB cable. Whichever path is up delivers it.
 - Events carry the PC's timestamp; the board drops anything older than what it already has for that session,
-  so out-of-order delivery can't resurrect a stale state.
+  so the duplicate from the second path, or out-of-order delivery, can't resurrect a stale state.
 
 ## Hardware
 
@@ -77,6 +82,9 @@ The board joins `--ssid` (2.4 GHz only). The password is read from the saved Win
 (default: the SSID), written to a temp file, uploaded as `wifi_secret.py` and deleted. It is never printed or
 committed. After a reboot the board answers at `http://agentboard.local` (`GET /` lists sessions as JSON) and
 shows its IP at the bottom of the screen.
+
+Later deploys can drop `--ssid`: then only the code is updated and the board keeps the networks it knows.
+Passing `--ssid` replaces that list with one network.
 
 ### 3. Hook up your agents
 Use the **full path** of a CPython 3 interpreter: on Windows the `python` alias adds ~150 ms to every hook.
@@ -145,8 +153,31 @@ cp omp/index.ts ~/.omp/agent/extensions/agentboard/index.ts
 Covers prompts, `ask` questions, tool approvals (tracked per `approvalId`), end of turn, `/new`/`/resume` and exit.
 </details>
 
-Set `AGENTBOARD_URL` (e.g. `http://192.168.1.42`) to point the hooks somewhere else, such as a local capture
-server while testing.
+Set `AGENTBOARD_URL` (e.g. `http://192.168.1.42`) to point the hooks at another board address, and
+`AGENTBOARD_BRIDGE` to move the bridge address (empty disables it), e.g. for a local capture server while testing.
+
+### 4. Optional: wired mode (USB bridge)
+When the board is plugged into your PC, it can get events over the cable, which helps when there's no 2.4 GHz
+Wi-Fi, or when the router doesn't let devices talk to each other (common on guest and some ISP routers).
+```
+uv run pc/bridge.py [--port COM5]
+```
+Keep it running in a terminal ([uv](https://docs.astral.sh/uv/) fetches `pyserial` on first run). It holds the
+serial port and listens on `127.0.0.1:8765` only. The hooks already send there too, so nothing else to set up.
+The footer shows `USB` while the link is alive (e.g. `192.168.1.42 USB`, or just `USB` without Wi-Fi).
+Stop the bridge before running `deploy.py`: both need the port.
+
+### 5. Change Wi-Fi network
+With the bridge running and the board plugged in:
+```
+uv run pc/bridge.py wifi --ssid "Office" [--profile "Office 5G"] [--prompt]
+```
+The password comes from the saved Windows profile (`--profile`, default: same as the SSID), or you type it
+(`--prompt`, or automatically when no profile is saved). The board saves it, reconnects within seconds without a
+reboot, and **remembers up to 5 networks**: at boot it joins whichever known network is in range, most recently
+added first. The same thing as an API call: `POST http://127.0.0.1:8765/wifi` with
+`{"ssid": "...", "password": "..."}`. Changing Wi-Fi deliberately needs the cable: the board's own Wi-Fi API can't
+do it, so nobody on your network can repoint your board.
 
 ## Screensaver
 
@@ -187,6 +218,9 @@ The first event from any session brings the list straight back.
   the board only answers IPv4 (A) mDNS queries. The notifier and the omp extension already resolve IPv4 only.
 - **Red and green swapped on the LED**: your LED uses GRB order; drop the `RGBPixel` subclass in `firmware/main.py`.
 - **Nothing on the board from Codex**: approve the hooks in Codex's `/hooks` screen.
+- **The board shows an IP but the PC can't reach it** (ping fails too): the router isolates Wi-Fi devices from
+  each other, often between its 2.4 and 5 GHz networks. Use wired mode.
+- **`deploy.py`: mpremote failed**: the USB bridge (or another serial tool) holds the port. Stop it first.
 
 ## Development
 

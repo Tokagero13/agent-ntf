@@ -10,10 +10,10 @@ import machine
 from machine import Pin
 
 import lcd
+import netcfg
 import saver
 import wifi_secret
 from sessions import Sessions, parse_event
-
 
 
 class RGBPixel(neopixel.NeoPixel):
@@ -25,7 +25,11 @@ D = lcd.LCD()  # allocate the 110 KB framebuffer before Wi-Fi fragments the heap
 NP = RGBPixel(Pin(8), 1)
 BTN = Pin(9, Pin.IN, Pin.PULL_UP)
 WLAN = network.WLAN(network.STA_IF)
-NET = {"ip": None}
+NET = {"ip": None, "ssid": None}
+# known networks, most recent first; older deploys wrote a single SSID/PASSWORD
+NETS = list(wifi_secret.NETWORKS) if hasattr(wifi_secret, "NETWORKS") else [(wifi_secret.SSID, wifi_secret.PASSWORD)]
+RECONNECT = asyncio.Event()  # set when the bridge delivers a new network
+USB = {"seen": None}  # ticks_ms of the last line from the USB bridge
 
 BLACK = lcd.rgb(0, 0, 0)
 WHITE = lcd.rgb(255, 255, 255)
@@ -41,23 +45,81 @@ ROW_H = 32
 TOP = 34
 
 
+def _visible():
+    if len(NETS) < 2:
+        return []  # nothing to choose between: skip the ~2 s blocking scan
+    names = []
+    try:
+        for n in WLAN.scan():
+            try:
+                names.append(n[0].decode())
+            except UnicodeError:
+                pass
+    except OSError:
+        pass
+    return names
+
+
 async def wifi_task():
     network.hostname("agentboard")
     WLAN.active(True)
     WLAN.config(pm=WLAN.PM_NONE)  # power save adds ~600 ms to every request
     while True:
+        if RECONNECT.is_set():
+            RECONNECT.clear()
+            WLAN.disconnect()
+            await asyncio.sleep_ms(500)
         if not WLAN.isconnected():
-            NET["ip"] = None
-            try:
-                WLAN.connect(wifi_secret.SSID, wifi_secret.PASSWORD)
-            except OSError:
-                pass
-            for _ in range(30):
-                if WLAN.isconnected():
-                    break
-                await asyncio.sleep_ms(500)
-        NET["ip"] = WLAN.ipconfig("addr4")[0] if WLAN.isconnected() else None
-        await asyncio.sleep(5)
+            NET["ip"] = NET["ssid"] = None
+            net = netcfg.pick(NETS, _visible())
+            if net:
+                try:
+                    WLAN.connect(net[0], net[1])
+                except OSError:
+                    pass
+                for _ in range(30):
+                    if WLAN.isconnected():
+                        break
+                    await asyncio.sleep_ms(500)
+        if WLAN.isconnected():
+            NET["ip"], NET["ssid"] = WLAN.ipconfig("addr4")[0], WLAN.config("ssid")
+        try:
+            await asyncio.wait_for(RECONNECT.wait(), 5)  # re-check every 5 s, or at once for a new network
+        except asyncio.TimeoutError:
+            pass
+
+
+def usb_line(line):
+    # one command from pc/bridge.py; replies go back on the same cable
+    if line.startswith("/e?"):
+        ev = parse_event(line)
+        if ev:
+            S.apply(ev, time.time())
+    elif line.startswith("WIFI "):
+        net = netcfg.parse_wifi(line[5:])
+        if net is None:
+            print("ERR WIFI invalid ssid or password")
+            return
+        NETS[:] = netcfg.add_network(NETS, net[0], net[1])
+        with open("wifi_secret.py", "w") as f:
+            f.write(netcfg.render(NETS))
+        print("OK WIFI", net[0])
+        RECONNECT.set()
+    elif line == "STATE":
+        print("STATE", json.dumps({"rows": S.rows(time.time()), "ip": NET["ip"], "ssid": NET["ssid"]}))
+
+
+async def usb_task():
+    reader = asyncio.StreamReader(sys.stdin)
+    while True:
+        line = await reader.readline()
+        try:
+            line = (line.decode() if isinstance(line, bytes) else line).strip()
+            USB["seen"] = time.ticks_ms()
+            if len(line) < 1024:
+                usb_line(line)
+        except Exception as e:
+            sys.print_exception(e)
 
 
 def _respond(w, status, body=b""):
@@ -98,8 +160,10 @@ async def handle(r, w):
 
 
 def footer():
-    ip = NET["ip"] or "NO WIFI"
-    D.fb.text(ip, (lcd.W - 8 * len(ip)) // 2, lcd.H - 16, GREY if NET["ip"] else RED)  # centred: corners are rounded
+    usb = USB["seen"] is not None and time.ticks_diff(time.ticks_ms(), USB["seen"]) < 12000  # bridge pings every 5 s
+    ip = NET["ip"]
+    text = (ip + " USB" if usb else ip) if ip else ("USB" if usb else "NO WIFI")
+    D.fb.text(text, (lcd.W - 8 * len(text)) // 2, lcd.H - 16, GREY if ip or usb else RED)  # centred: rounded corners
 
 
 def render(rows, alert, on):
@@ -173,7 +237,7 @@ async def button_task():
 
 async def main():
     await asyncio.start_server(handle, "0.0.0.0", 80)
-    await asyncio.gather(wifi_task(), ui_task(), button_task())
+    await asyncio.gather(wifi_task(), usb_task(), ui_task(), button_task())
 
 
 try:

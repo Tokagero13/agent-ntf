@@ -16,6 +16,7 @@ import sys  # noqa: E402
 from urllib.parse import urlencode, urlsplit, urlunsplit  # noqa: E402
 
 BASE = "http://agentboard.local"
+BRIDGE = "http://127.0.0.1:8765"  # pc/bridge.py: forwards events over the USB cable
 _DETACH = (
     getattr(subprocess, "DETACHED_PROCESS", 0)
     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -51,19 +52,34 @@ def ipv4_url(url):
     return urlunsplit(p._replace(netloc=ip + (":%d" % p.port if p.port else "")))
 
 
-def send(url):
-    try:
-        import urllib.request
+def targets(env):
+    # Wi-Fi and USB bridge both get every event; the board drops the duplicate (same timestamp)
+    bridge = env.get("AGENTBOARD_BRIDGE", BRIDGE)
+    return ([bridge] if bridge else []) + [env.get("AGENTBOARD_URL", BASE)]
 
-        urllib.request.urlopen(ipv4_url(url), timeout=3).close()
-    except Exception:
-        pass  # board off or unreachable: nothing to do
+
+def send(*urls):
+    # in parallel: a dead path (closed localhost port fails only after ~2 s on Windows) must not delay the other
+    import threading
+    import urllib.request
+
+    def one(url):
+        try:
+            urllib.request.urlopen(ipv4_url(url), timeout=3).close()
+        except Exception:
+            pass  # that path is down: nothing to do
+
+    workers = [threading.Thread(target=one, args=(u,)) for u in urls]
+    for w in workers:
+        w.start()
+    for w in workers:
+        w.join()
 
 
 def main(argv, stdin):
     try:
         if argv[:1] == ["--send"]:
-            send(argv[1])
+            send(*argv[1:])
             return 0
         agent, state = argv[0], argv[1]
         try:
@@ -72,10 +88,10 @@ def main(argv, stdin):
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        url = build_url(agent, state, payload, T0, os.environ.get("AGENTBOARD_URL", BASE))
-        if url:
+        urls = [build_url(agent, state, payload, T0, base) for base in targets(os.environ)]
+        if urls[0]:
             subprocess.Popen(
-                [sys.executable, "-I", os.path.abspath(__file__), "--send", url],
+                [sys.executable, "-I", os.path.abspath(__file__), "--send"] + urls,
                 creationflags=_DETACH,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
