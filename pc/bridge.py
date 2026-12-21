@@ -4,21 +4,30 @@
 # ///
 """AgentBoard USB bridge: delivers events to the board over its USB cable.
 
-  uv run pc/bridge.py [--port COM5] [--listen 8765]         keep it running (stop it before deploy.py: both need the port)
+  uv run pc/bridge.py [--port auto|COM5] [--listen 8765]    run it here (deploy.py stops and restarts it itself)
+  uv run pc/bridge.py install | uninstall                    start it at every Windows sign-in, no console window
   uv run pc/bridge.py wifi --ssid NAME [--profile PROFILE]   give the board a new Wi-Fi network (bridge must be running)
 
-HTTP API, 127.0.0.1 only:  GET /e?...  (same as the board) -> 204 | GET / -> board state | POST /wifi {"ssid","password"}
+HTTP API, 127.0.0.1 only:  GET /e?...  (same as the board) -> 204 | GET / -> board state |
+                           POST /wifi {"ssid","password"} | POST /quit (frees the serial port)
 """
 import argparse
 import http.server
 import json
 import os
 import queue
+import shutil
+import socket
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 
 REPLY_PREFIXES = ("OK ", "ERR ", "STATE ")
+BOARD_USB_ID = (0x303A, 0x1001)  # Espressif USB-Serial/JTAG
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "AgentBoardBridge"
 
 
 def log(msg):
@@ -118,13 +127,22 @@ def make_server(link, port, timeout=3.0):
             raw = self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 65536))
             if not self._local():
                 return
-            if self.path != "/wifi":
+            if self.path not in ("/wifi", "/quit"):
                 return self._reply(404)
             if self.headers.get("Origin"):  # a web page in your browser, not a local tool
                 return self._reply(403, {"ok": False, "error": "browser requests not allowed"})
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 # cross-site pages can only send form/text bodies without a CORS preflight, which we never answer
                 return self._reply(415, {"ok": False, "error": "Content-Type must be application/json"})
+            if self.path == "/quit":
+                log("stopping: asked by a local tool")
+                self._reply(200, {"ok": True})
+
+                def stop():
+                    self.server.shutdown()
+                    self.server.server_close()  # stop_running() watches for the listening socket to go away
+
+                return threading.Thread(target=stop, daemon=True).start()
             try:
                 if len(raw) > 1024:
                     raise ValueError
@@ -152,14 +170,43 @@ def make_server(link, port, timeout=3.0):
     return srv
 
 
+def pick_port(ports):
+    """Serial device name of the plugged-in board, found by its USB ID, or None."""
+    for p in ports:
+        if (p.vid, p.pid) == BOARD_USB_ID:
+            return p.device
+    return None
+
+
+def stop_running(listen):
+    """Ask a bridge on this PC to quit and wait until it is gone. False if none was running."""
+    req = urllib.request.Request("http://127.0.0.1:%d/quit" % listen, data=b"{}",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        urllib.request.urlopen(req, timeout=3).close()
+    except OSError:
+        return False
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", listen), 0.2).close()
+        except OSError:
+            return True
+        time.sleep(0.1)
+    return True
+
+
 def serve_serial(link, portname):
     import serial  # only the running bridge needs pyserial
+    from serial.tools import list_ports
 
     while True:
+        name = pick_port(list_ports.comports()) if portname == "auto" else portname
         try:
-            with serial.Serial(portname, 115200, timeout=1) as ser:
+            if name is None:
+                raise OSError("board not plugged in")
+            with serial.Serial(name, 115200, timeout=1) as ser:
                 link.attach(ser)
-                log("board connected on %s" % portname)
+                log("board connected on %s" % name)
                 while True:
                     raw = ser.readline()
                     if raw:
@@ -178,6 +225,9 @@ def heartbeat(link):
 
 
 def run_bridge(args):
+    if args.log:  # started at sign-in with no console: keep the log in a file
+        os.makedirs(os.path.dirname(args.log), exist_ok=True)
+        sys.stderr = open(args.log, "w", encoding="utf-8")
     link = Link()
     threading.Thread(target=serve_serial, args=(link, args.port), daemon=True).start()
     threading.Thread(target=heartbeat, args=(link,), daemon=True).start()
@@ -187,6 +237,51 @@ def run_bridge(args):
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+
+
+def installed_command():
+    """The command registered to start the bridge at sign-in, or None."""
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def start_detached(command):
+    subprocess.Popen(command, close_fds=True,
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+
+
+def run_install():
+    import winreg
+
+    uvw = shutil.which("uvw")
+    if not uvw:
+        print("install: uvw not found (it ships with uv for Windows)", file=sys.stderr)
+        return 1
+    logfile = os.path.join(os.environ["LOCALAPPDATA"], "agentboard", "bridge.log")
+    command = '"%s" run --gui-script "%s" --log "%s"' % (uvw, os.path.abspath(__file__), logfile)
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, command)
+    stop_running(8765)  # a bridge started by hand would hold the port
+    start_detached(command)
+    print("installed: the bridge starts at every sign-in and is starting now (log: %s)" % logfile)
+    return 0
+
+
+def run_uninstall():
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, RUN_NAME)
+    except FileNotFoundError:
+        pass
+    print("uninstalled: no longer starts at sign-in" + ("; stopped the running bridge" if stop_running(8765) else ""))
+    return 0
 
 
 def run_wifi(args):
@@ -215,6 +310,10 @@ def run_wifi(args):
 
 
 def main(argv):
+    if argv[:1] == ["install"]:
+        return run_install()
+    if argv[:1] == ["uninstall"]:
+        return run_uninstall()
     if argv[:1] == ["wifi"]:
         ap = argparse.ArgumentParser(prog="bridge.py wifi", description="Send a Wi-Fi network to the board")
         ap.add_argument("--ssid", required=True, help="2.4 GHz network for the board")
@@ -223,8 +322,9 @@ def main(argv):
         ap.add_argument("--listen", type=int, default=8765, help="bridge port")
         return run_wifi(ap.parse_args(argv[1:]))
     ap = argparse.ArgumentParser(prog="bridge.py", description="AgentBoard USB bridge")
-    ap.add_argument("--port", default="COM5", help="board serial port")
+    ap.add_argument("--port", default="auto", help="board serial port (auto: find the board by its USB ID)")
     ap.add_argument("--listen", type=int, default=8765, help="local HTTP port")
+    ap.add_argument("--log", help="write the log to this file instead of the console")
     return run_bridge(ap.parse_args(argv))
 
 

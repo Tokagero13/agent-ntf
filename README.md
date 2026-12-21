@@ -160,12 +160,16 @@ Set `AGENTBOARD_URL` (e.g. `http://192.168.1.42`) to point the hooks at another 
 When the board is plugged into your PC, it can get events over the cable, which helps when there's no 2.4 GHz
 Wi-Fi, or when the router doesn't let devices talk to each other (common on guest and some ISP routers).
 ```
-uv run pc/bridge.py [--port COM5]
+uv run pc/bridge.py install
 ```
-Keep it running in a terminal ([uv](https://docs.astral.sh/uv/) fetches `pyserial` on first run). It holds the
-serial port and listens on `127.0.0.1:8765` only. The hooks already send there too, so nothing else to set up.
-The footer shows `USB` while the link is alive (e.g. `192.168.1.42 USB`, or just `USB` without Wi-Fi).
-Stop the bridge before running `deploy.py`: both need the port.
+That's it: the bridge now starts at every Windows sign-in, without a console window and without admin rights
+([uv](https://docs.astral.sh/uv/) fetches `pyserial` on first run), and it starts right away. While the board is
+unplugged it just waits; plug the board in (any USB socket, it's found by its USB ID) and it connects within about
+2 s. The footer shows `USB` while the link is alive (e.g. `192.168.1.42 USB`, or just `USB` without Wi-Fi).
+The bridge listens on `127.0.0.1:8765` only, and the hooks already send there too. `deploy.py` stops it for the
+flash and restarts it after. Log: `%LOCALAPPDATA%\agentboard\bridge.log`.
+`uv run pc/bridge.py uninstall` stops it and removes it from sign-in; `uv run pc/bridge.py [--port COM5]` runs it
+in a terminal instead.
 
 ### 5. Change Wi-Fi network
 With the bridge running and the board plugged in:
@@ -222,7 +226,9 @@ The first event from any session brings the list straight back.
 - **Nothing on the board from Codex**: approve the hooks in Codex's `/hooks` screen.
 - **The board shows an IP but the PC can't reach it** (ping fails too): the router isolates Wi-Fi devices from
   each other, often between its 2.4 and 5 GHz networks. Use wired mode.
-- **`deploy.py`: mpremote failed**: the USB bridge (or another serial tool) holds the port. Stop it first.
+- **`deploy.py`: mpremote failed**: the board isn't plugged in, or another serial tool (a serial monitor, a bridge
+  started by hand in a terminal) holds the port. Close it, or pass `--port COM5` if several USB serial devices are
+  attached.
 
 ## Development
 

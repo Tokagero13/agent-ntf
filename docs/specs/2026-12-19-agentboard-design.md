@@ -80,7 +80,15 @@ Invoked by **absolute path** `<python.exe> -I` (measured ~41 ms start; the `pyth
   Boot/reconnect picks the first known network seen in a scan (scan skipped when only one is known: it blocks
   ~2 s), else the most recent. A `WIFI` line validates (SSID 1–32 bytes, password empty or 8–63), saves the
   list and reconnects without reboot. Old single `SSID`/`PASSWORD` files still load.
-- **Deploy**: `--ssid` optional; without it only code is copied and the saved networks stay.
+- **Deploy**: `--ssid` optional; without it only code is copied and the saved networks stay. `--port` defaults to
+  mpremote's `auto`; deploy stops a running bridge first (`POST /quit`) and restarts it after if it is installed.
+- **Autostart (user request, 2026-12-21)**: `bridge.py install` writes the per-user sign-in entry
+  `HKCU\…\CurrentVersion\Run\AgentBoardBridge` = `uvw run --gui-script bridge.py --log %LOCALAPPDATA%\agentboard\bridge.log`
+  (`pythonw`, no console; a sign-in scheduled task needs admin, verified) and starts it now; `uninstall` deletes
+  the entry and stops the bridge. The bridge runs from sign-in and waits: `--port auto` (default) looks up the board
+  by USB ID `303A:1001` on every 2 s retry, so it connects when plugged into any socket. A literal plug-in trigger
+  was rejected: Windows logs per-device arrival only in an off-by-default channel that needs admin to enable.
+  `POST /quit` (same `Host`/`Origin`/JSON checks as `/wifi`) stops the bridge; used by deploy, install, uninstall.
 - Changing Wi-Fi is not offered on the board's network API (anyone on the LAN could repoint the board).
 - Verified 2026-12-20 at a new location whose router isolates Wi-Fi clients: events delivered over USB
   with no Wi-Fi, `bridge.py wifi` joined the new network in ~9 s, list survived a code-only redeploy + reboot.

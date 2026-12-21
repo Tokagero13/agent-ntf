@@ -25,11 +25,28 @@ class FakePort:
                 threading.Timer(0.05, self.link.feed, args=(answer,)).start()
 
 
+class PickPortTest(unittest.TestCase):
+    class P:
+        def __init__(self, device, vid, pid):
+            self.device, self.vid, self.pid = device, vid, pid
+
+    def test_finds_the_board_among_other_ports(self):
+        ports = [self.P("COM3", None, None), self.P("COM7", 0x1A86, 0x7523), self.P("COM9", 0x303A, 0x1001)]
+        self.assertEqual(bridge.pick_port(ports), "COM9")
+
+    def test_no_board_plugged_in(self):
+        self.assertIsNone(bridge.pick_port([self.P("COM3", None, None)]))
+
+    def test_stop_running_with_no_bridge_is_false(self):
+        self.assertFalse(bridge.stop_running(1))  # nothing listens on port 1
+
+
 class BridgeTest(unittest.TestCase):
     def setUp(self):
         self.link = bridge.Link()
         self.srv = bridge.make_server(self.link, 0, timeout=0.5)
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
         self.base = "http://127.0.0.1:%d" % self.srv.server_address[1]
 
     def tearDown(self):
@@ -115,6 +132,27 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.call("/e?a=claude&s=done&t=1", headers=evil)[0], 403)
         self.assertEqual(self.call("/wifi", {"ssid": "Evil", "password": "secret123"}, evil)[0], 403)
         self.assertEqual(port.written, [])
+
+    def test_quit_stops_the_bridge(self):
+        # deploy.py and uninstall use this to free the serial port
+        self.assertEqual(self.call("/quit", {"by": "test"})[0], 200)
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
+
+    def test_quit_rejects_browser_origin(self):
+        self.assertEqual(self.call("/quit", {"by": "test"}, {"Origin": "https://evil.example"})[0], 403)
+        self.thread.join(0.3)
+        self.assertTrue(self.thread.is_alive())
+
+    def test_quit_requires_json_content_type(self):
+        self.assertEqual(self.call("/quit", {"by": "test"}, {"Content-Type": "text/plain"})[0], 415)
+        self.thread.join(0.3)
+        self.assertTrue(self.thread.is_alive())
+
+    def test_stop_running_stops_a_live_bridge(self):
+        self.assertTrue(bridge.stop_running(self.srv.server_address[1]))
+        self.thread.join(2)
+        self.assertFalse(self.thread.is_alive())
 
     def test_localhost_host_accepted(self):
         port = FakePort(self.link)
