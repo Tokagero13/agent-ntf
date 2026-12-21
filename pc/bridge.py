@@ -26,8 +26,8 @@ import urllib.request
 
 REPLY_PREFIXES = ("OK ", "ERR ", "STATE ")
 BOARD_USB_ID = (0x303A, 0x1001)  # Espressif USB-Serial/JTAG
-RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "AgentBoardBridge"
+STARTUP_LINK = os.path.join(os.environ.get("APPDATA", ""), r"Microsoft\Windows\Start Menu\Programs\Startup",
+                            "AgentBoard Bridge.lnk")
 
 
 def log(msg):
@@ -39,15 +39,29 @@ class Link:
 
     def __init__(self):
         self._port = None
+        self.released = False
         self._write = threading.Lock()
         self._asking = threading.Lock()  # one question at a time, so answers cannot cross
         self._replies = queue.Queue()
 
     def attach(self, port):
-        self._port = port
+        with self._write:
+            if self.released:
+                return False
+            self._port = port
+            return True
 
     def detach(self):
         self._port = None
+
+    def release(self):
+        """Close the port for good, never mid-write: another program is about to open it."""
+        with self._write:
+            self.released = True
+            port, self._port = self._port, None
+            if port is not None:
+                port.cancel_read()  # wakes serve_serial's readline
+                port.close()
 
     @property
     def up(self):
@@ -139,6 +153,7 @@ def make_server(link, port, timeout=3.0):
                 self._reply(200, {"ok": True})
 
                 def stop():
+                    link.release()
                     self.server.shutdown()
                     self.server.server_close()  # stop_running() watches for the listening socket to go away
 
@@ -164,7 +179,11 @@ def make_server(link, port, timeout=3.0):
         def log_message(self, *args):
             pass
 
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    class Server(http.server.ThreadingHTTPServer):
+        # on Windows SO_REUSEADDR lets a second bridge share the port, and /quit would stop only one of them
+        allow_reuse_address = allow_reuse_port = False
+
+    srv = Server(("127.0.0.1", port), Handler)
     bound = srv.server_address[1]
     srv.local_hosts = {"127.0.0.1:%d" % bound, "localhost:%d" % bound}
     return srv
@@ -199,13 +218,14 @@ def serve_serial(link, portname):
     import serial  # only the running bridge needs pyserial
     from serial.tools import list_ports
 
-    while True:
+    while not link.released:
         name = pick_port(list_ports.comports()) if portname == "auto" else portname
         try:
             if name is None:
                 raise OSError("board not plugged in")
             with serial.Serial(name, 115200, timeout=1) as ser:
-                link.attach(ser)
+                if not link.attach(ser):
+                    return
                 log("board connected on %s" % name)
                 while True:
                     raw = ser.readline()
@@ -239,47 +259,37 @@ def run_bridge(args):
         pass
 
 
-def installed_command():
-    """The command registered to start the bridge at sign-in, or None."""
-    import winreg
-
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
-            return winreg.QueryValueEx(k, RUN_NAME)[0]
-    except OSError:
-        return None
-
-
-def start_detached(command):
-    subprocess.Popen(command, close_fds=True,
-                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
+def start_installed():
+    """Open the Startup shortcut the way Windows does at sign-in. False if the bridge isn't installed."""
+    if not os.path.exists(STARTUP_LINK):
+        return False
+    os.startfile(STARTUP_LINK)
+    return True
 
 
 def run_install():
-    import winreg
-
     uvw = shutil.which("uvw")
     if not uvw:
         print("install: uvw not found (it ships with uv for Windows)", file=sys.stderr)
         return 1
     logfile = os.path.join(os.environ["LOCALAPPDATA"], "agentboard", "bridge.log")
-    command = '"%s" run --gui-script "%s" --log "%s"' % (uvw, os.path.abspath(__file__), logfile)
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-        winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, command)
+    # a Startup-folder shortcut: no admin, and target/arguments are stored apart (a Run key caps the command at 260)
+    script = ("$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:AB_LINK); $s.TargetPath = $env:AB_TARGET;"
+              " $s.Arguments = $env:AB_ARGS; $s.WorkingDirectory = $env:AB_DIR; $s.Save()")
+    env = dict(os.environ, AB_LINK=STARTUP_LINK, AB_TARGET=uvw, AB_DIR=os.path.dirname(os.path.abspath(__file__)),
+               AB_ARGS='run --gui-script "%s" --log "%s"' % (os.path.abspath(__file__), logfile))
+    if subprocess.run(["powershell", "-NoProfile", "-Command", script], env=env).returncode:
+        print("install: could not create %s" % STARTUP_LINK, file=sys.stderr)
+        return 1
     stop_running(8765)  # a bridge started by hand would hold the port
-    start_detached(command)
+    start_installed()
     print("installed: the bridge starts at every sign-in and is starting now (log: %s)" % logfile)
     return 0
 
 
 def run_uninstall():
-    import winreg
-
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
-            winreg.DeleteValue(k, RUN_NAME)
-    except FileNotFoundError:
-        pass
+    if os.path.exists(STARTUP_LINK):
+        os.remove(STARTUP_LINK)
     print("uninstalled: no longer starts at sign-in" + ("; stopped the running bridge" if stop_running(8765) else ""))
     return 0
 

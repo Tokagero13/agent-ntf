@@ -13,7 +13,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [os.path.join(HERE, "pc"), os.path.join(HERE, "firmware")]
-from bridge import installed_command, start_detached, stop_running  # noqa: E402
+from bridge import start_installed, stop_running  # noqa: E402
 from netcfg import render  # noqa: E402
 from winwifi import wifi_key  # noqa: E402
 
@@ -48,15 +48,14 @@ def main():
         print("deploy: " + ("wifi_secret.py " if args.ssid else "") + " ".join(FILES) + " -> " + port)
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL).returncode
         if rc:
-            sys.exit("deploy: mpremote failed (exit %d); is the board plugged in, or another serial tool open?" % rc)
+            sys.exit("deploy: mpremote failed (exit %d). Board busy (e.g. searching for Wi-Fi)? Run deploy again. "
+                     "Still failing: is it plugged in, or is another serial tool open?" % rc)
         print("deploy: done, board rebooting")
     finally:
         if os.path.exists(secret):
             os.remove(secret)
         os.rmdir(tmp)
-        command = installed_command()
-        if command:
-            start_detached(command)
+        if start_installed():
             print("deploy: restarted the USB bridge")
         elif bridge_was_running:
             print("deploy: the USB bridge was stopped; start it again with: uv run pc/bridge.py")

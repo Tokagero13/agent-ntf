@@ -226,9 +226,10 @@ The first event from any session brings the list straight back.
 - **Nothing on the board from Codex**: approve the hooks in Codex's `/hooks` screen.
 - **The board shows an IP but the PC can't reach it** (ping fails too): the router isolates Wi-Fi devices from
   each other, often between its 2.4 and 5 GHz networks. Use wired mode.
-- **`deploy.py`: mpremote failed**: the board isn't plugged in, or another serial tool (a serial monitor, a bridge
-  started by hand in a terminal) holds the port. Close it, or pass `--port COM5` if several USB serial devices are
-  attached.
+- **`deploy.py`: mpremote failed / could not enter raw repl**: run it again. While the board searches for a Wi-Fi
+  network it can miss mpremote's interrupt now and then. Still failing: the board isn't plugged in, or another
+  serial tool (a serial monitor, a bridge started by hand in a terminal) holds the port; close it, or pass
+  `--port COM5` if several USB serial devices are attached.
 
 ## Development
 

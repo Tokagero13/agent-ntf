@@ -82,13 +82,20 @@ Invoked by **absolute path** `<python.exe> -I` (measured ~41 ms start; the `pyth
   list and reconnects without reboot. Old single `SSID`/`PASSWORD` files still load.
 - **Deploy**: `--ssid` optional; without it only code is copied and the saved networks stay. `--port` defaults to
   mpremote's `auto`; deploy stops a running bridge first (`POST /quit`) and restarts it after if it is installed.
-- **Autostart (user request, 2026-12-21)**: `bridge.py install` writes the per-user sign-in entry
-  `HKCU\…\CurrentVersion\Run\AgentBoardBridge` = `uvw run --gui-script bridge.py --log %LOCALAPPDATA%\agentboard\bridge.log`
-  (`pythonw`, no console; a sign-in scheduled task needs admin, verified) and starts it now; `uninstall` deletes
-  the entry and stops the bridge. The bridge runs from sign-in and waits: `--port auto` (default) looks up the board
+- **Autostart (user request, 2026-12-21)**: `bridge.py install` creates the shortcut
+  `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\AgentBoard Bridge.lnk` → `uvw` with arguments
+  `run --gui-script bridge.py --log %LOCALAPPDATA%\agentboard\bridge.log` (`pythonw`, no console) and opens it now
+  (`os.startfile`, the same shell launch sign-in uses); `uninstall` deletes it and stops the bridge. Not a sign-in
+  scheduled task (needs admin, verified) and not a `HKCU\…\Run` value (its command line is capped at 260
+  characters; the full `uvw` path plus arguments measured 261). The bridge runs from sign-in and waits: `--port auto` (default) looks up the board
   by USB ID `303A:1001` on every 2 s retry, so it connects when plugged into any socket. A literal plug-in trigger
   was rejected: Windows logs per-device arrival only in an off-by-default channel that needs admin to enable.
-  `POST /quit` (same `Host`/`Origin`/JSON checks as `/wifi`) stops the bridge; used by deploy, install, uninstall.
+  `POST /quit` (same `Host`/`Origin`/JSON checks as `/wifi`) closes the serial port (never mid-write, never
+  reopened) and then the HTTP socket, so the port is free when `stop_running` returns; used by deploy, install,
+  uninstall; deploy reopens the shortcut afterwards when it exists. The HTTP server binds without `SO_REUSEADDR`:
+  on Windows it let a second bridge share port 8765, and `/quit` then stopped only one of them (observed).
+  Known: with no known Wi-Fi in range, about 1 in 4 deploys right after stopping the bridge still hit mpremote's
+  "could not enter raw repl"; running deploy again works (cause unproven: blocking scan/connect suspected).
 - Changing Wi-Fi is not offered on the board's network API (anyone on the LAN could repoint the board).
 - Verified 2026-12-20 at a new location whose router isolates Wi-Fi clients: events delivered over USB
   with no Wi-Fi, `bridge.py wifi` joined the new network in ~9 s, list survived a code-only redeploy + reboot.

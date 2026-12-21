@@ -16,7 +16,13 @@ class FakePort:
     """Stands in for the serial port; `reply` maps a written command prefix to the board's answer line."""
 
     def __init__(self, link, reply=None):
-        self.link, self.reply, self.written = link, reply or {}, []
+        self.link, self.reply, self.written, self.closed = link, reply or {}, [], False
+
+    def cancel_read(self):
+        pass
+
+    def close(self):
+        self.closed = True
 
     def write(self, data):
         self.written.append(data)
@@ -139,6 +145,16 @@ class BridgeTest(unittest.TestCase):
         self.thread.join(2)
         self.assertFalse(self.thread.is_alive())
 
+    def test_quit_closes_the_serial_port_before_answering_stop(self):
+        # deploy.py opens the port as soon as stop_running() returns: it must already be closed and stay closed
+        port = FakePort(self.link)
+        self.link.attach(port)
+        self.assertTrue(bridge.stop_running(self.srv.server_address[1]))
+        self.assertTrue(port.closed)
+        self.assertFalse(self.link.up)
+        self.link.attach(FakePort(self.link))  # serve_serial reopening after quit must not take the port
+        self.assertFalse(self.link.up)
+
     def test_quit_rejects_browser_origin(self):
         self.assertEqual(self.call("/quit", {"by": "test"}, {"Origin": "https://evil.example"})[0], 403)
         self.thread.join(0.3)
@@ -148,6 +164,11 @@ class BridgeTest(unittest.TestCase):
         self.assertEqual(self.call("/quit", {"by": "test"}, {"Content-Type": "text/plain"})[0], 415)
         self.thread.join(0.3)
         self.assertTrue(self.thread.is_alive())
+
+    def test_second_bridge_cannot_take_the_same_port(self):
+        # Windows SO_REUSEADDR lets two listeners share a port: /quit would then stop only one of them
+        with self.assertRaises(OSError):
+            bridge.make_server(bridge.Link(), self.srv.server_address[1])
 
     def test_stop_running_stops_a_live_bridge(self):
         self.assertTrue(bridge.stop_running(self.srv.server_address[1]))
